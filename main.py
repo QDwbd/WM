@@ -26,7 +26,7 @@ TG_MAX_LENGTH = 4096
 
 try:
     SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
-except ZoneInfoNotFoundError:  # pragma: no cover - 系统无 tzdata 时兜底
+except ZoneInfoNotFoundError:
     from datetime import timezone
 
     SHANGHAI_TZ = timezone(timedelta(hours=8))
@@ -70,7 +70,6 @@ def wind_direction(deg):
 
 
 def _request_with_retry(session, method, url, **kwargs):
-    """3 次重试，退避 1s / 2s；最后一次失败时把异常抛给调用方。"""
     last_error = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
@@ -187,7 +186,6 @@ def get_qweather(session, key, location):
 
 
 def get_weather(session):
-    """成功返回天气文本；失败返回 None（调用方决定兜底还是退出）。"""
     key = os.environ.get("WEATHER_API_KEY")
     location = os.environ.get("WEATHER_LOCATION")
     if not key or not location:
@@ -201,7 +199,6 @@ def get_weather(session):
 
 
 def extract_weather_from_readme(path=README_FILE):
-    """从旧 README 里取回上一次成功的天气文本，避免失败文案写进页面。"""
     try:
         with open(path, "r", encoding="utf-8") as f:
             content = f.read()
@@ -219,21 +216,70 @@ def extract_weather_from_readme(path=README_FILE):
     return weather or None
 
 
+def _empty_history():
+    return {"songs": {}, "days": {}}
+
+
+def _convert_old_history(data):
+    history = _empty_history()
+    for date in sorted(data.keys()):
+        entries = data.get(date)
+        if not isinstance(entries, list):
+            continue
+        day_entries = []
+        for song in entries:
+            if isinstance(song, dict):
+                song_id = song.get("id")
+                name = song.get("name") or "未知歌曲"
+                artist = song.get("artist") or "未知歌手"
+                if song_id is not None:
+                    history["songs"][str(song_id)] = {"name": name, "artist": artist}
+                    day_entries.append(song_id)
+                else:
+                    day_entries.append(f"title:{name} - {artist}")
+            else:
+                day_entries.append(f"legacy:{song}")
+        history["days"][date] = day_entries
+    return history
+
+
 def load_history():
     if not os.path.exists(DATA_FILE):
-        return {}
+        return _empty_history()
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, json.JSONDecodeError) as e:
         logger.error("load_history error: %s", e)
-        return {}
-    return data if isinstance(data, dict) else {}
+        return _empty_history()
+    if not isinstance(data, dict):
+        return _empty_history()
+    if "days" in data and "songs" in data:
+        days = data.get("days")
+        songs = data.get("songs")
+        if not isinstance(days, dict) or not isinstance(songs, dict):
+            return _empty_history()
+        return {
+            "songs": {str(k): v for k, v in songs.items() if isinstance(v, dict)},
+            "days": {k: v for k, v in days.items() if isinstance(v, list)},
+        }
+    return _convert_old_history(data)
 
 
 def save_history(data):
+    days = dict(sorted(data.get("days", {}).items())[-MAX_HISTORY_DAYS:])
+    referenced = set()
+    for entries in days.values():
+        for entry in entries:
+            if isinstance(entry, int) or (isinstance(entry, str) and entry.isdigit()):
+                referenced.add(str(entry))
+    songs = {
+        k: v
+        for k, v in sorted(data.get("songs", {}).items())
+        if k in referenced
+    }
     with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+        json.dump({"days": days, "songs": songs}, f, ensure_ascii=False, indent=2)
         f.write("\n")
 
 
@@ -246,15 +292,50 @@ def song_key(song):
     return f"title:{song.get('name', '')} - {song.get('artist', '')}"
 
 
-def normalize_history_keys(songs):
-    if not isinstance(songs, list):
-        return []
-    return [song_key(song) for song in songs]
+def day_entry(song):
+    if not isinstance(song, dict):
+        return f"legacy:{song}"
+    song_id = song.get("id")
+    if song_id is not None:
+        return song_id
+    name = song.get("name") or "未知歌曲"
+    artist = song.get("artist") or "未知歌手"
+    return f"title:{name} - {artist}"
+
+
+def normalize_history_keys(entries, songs=None):
+    if not isinstance(entries, list):
+        return {}
+    ranks = {}
+    for rank, entry in enumerate(entries, 1):
+        if isinstance(entry, dict):
+            ranks[song_key(entry)] = rank
+        elif isinstance(entry, int):
+            ranks[f"id:{entry}"] = rank
+            if songs:
+                meta = songs.get(str(entry))
+                if isinstance(meta, dict):
+                    ranks[f"title:{meta.get('name', '')} - {meta.get('artist', '')}"] = rank
+        elif isinstance(entry, str):
+            if entry.startswith("id:") or entry.startswith("title:") or entry.startswith("legacy:"):
+                ranks[entry] = rank
+            elif entry.isdigit():
+                ranks[f"id:{entry}"] = rank
+                if songs:
+                    meta = songs.get(entry)
+                    if isinstance(meta, dict):
+                        ranks[f"title:{meta.get('name', '')} - {meta.get('artist', '')}"] = rank
+            else:
+                ranks[f"legacy:{entry}"] = rank
+    return ranks
 
 
 def compare(today, yesterday_keys):
     result = []
-    previous_rank = {key: rank for rank, key in enumerate(yesterday_keys, 1)}
+    if isinstance(yesterday_keys, dict):
+        previous_rank = yesterday_keys
+    else:
+        previous_rank = {key: rank for rank, key in enumerate(yesterday_keys, 1)}
     for rank, song in enumerate(today, 1):
         if not isinstance(song, dict):
             continue
@@ -293,7 +374,6 @@ def song_link(song_id):
 
 
 def song_anchor(song_id, name, artist):
-    """README 和 TG 共用：有 id 出链接，没 id 只出纯文本，避免 ?id=None 坏链接。"""
     text = html.escape(f"{name} - {artist}")
     if song_id is None:
         return text
@@ -324,12 +404,10 @@ def write_readme_content(content, path=README_FILE):
 
 
 def _strip_update_time(content):
-    # 时间戳和天气在同一行（…<br><br>更新时间：…），只抹掉时间值本身。
     return re.sub(r"更新时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", "更新时间：", content)
 
 
 def readme_changed(new_content, path=README_FILE):
-    """去掉时间戳再比对：歌单和天气都没变时不重写，避免每 2 小时一次无效提交。"""
     if not os.path.exists(path):
         return True
     try:
@@ -341,7 +419,6 @@ def readme_changed(new_content, path=README_FILE):
 
 
 def send_tg(session, songs, weather):
-    """返回 True 表示已发送或无需发送；False 表示 TG 失败（只记日志，不阻塞提交）。"""
     token = os.environ.get("TG_TOKEN")
     chat_id = os.environ.get("TG_CHAT_ID")
     if not token or not chat_id:
@@ -405,13 +482,11 @@ def main():
             logger.warning("天气获取失败，沿用旧 README 的天气")
 
         history = load_history()
-        # 趋势只和昨天同一天比，不和上一轮（2 小时前）比。
-        yesterday = history.get(yesterday_key, [])
-        ranked = compare(today, normalize_history_keys(yesterday))
+        yesterday = history.get("days", {}).get(yesterday_key, [])
+        ranked = compare(today, normalize_history_keys(yesterday, history.get("songs", {})))
 
-        previous_today = history.get(today_key, [])
-        new_keys = [song_key(song) for song in today]
-        songs_changed = new_keys != normalize_history_keys(previous_today)
+        previous_today = history.get("days", {}).get(today_key, [])
+        songs_changed = [day_entry(song) for song in today] != list(previous_today)
 
         new_readme = build_readme(ranked, weather, now)
         content_changed = readme_changed(new_readme)
@@ -420,13 +495,14 @@ def main():
             return 0
 
         if songs_changed:
-            history[today_key] = today
-            history = dict(sorted(history.items())[-MAX_HISTORY_DAYS:])
+            for song in today:
+                if song.get("id") is not None:
+                    history["songs"][str(song["id"])] = {"name": song["name"], "artist": song["artist"]}
+            history["days"][today_key] = [day_entry(song) for song in today]
             save_history(history)
         if content_changed:
             write_readme_content(new_readme)
 
-        # TG 只在歌单变化时发：每 2 小时跑一次也不至于每小时/每 2 小时重复推同一份榜。
         if songs_changed:
             if not send_tg(session, today, weather):
                 logger.error("TG 发送失败，但数据已保存，不阻塞本次提交")
